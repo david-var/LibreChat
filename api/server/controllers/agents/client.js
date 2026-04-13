@@ -1,4 +1,5 @@
 require('events').EventEmitter.defaultMaxListeners = 100;
+const axios = require('axios');
 const { logger } = require('@librechat/data-schemas');
 const { getBufferString, HumanMessage } = require('@langchain/core/messages');
 const {
@@ -25,6 +26,7 @@ const {
   createMemoryProcessor,
   loadAgent: loadAgentFn,
   createMultiAgentMapper,
+  generateShortLivedToken,
   filterMalformedContentParts,
   countFormattedMessageTokens,
   hydrateMissingIndexTokenCounts,
@@ -38,11 +40,13 @@ const {
   createMetadataAggregator,
 } = require('@librechat/agents');
 const {
+  Tools,
   Constants,
   Permissions,
   VisionModes,
   ContentTypes,
   EModelEndpoint,
+  EToolResources,
   PermissionTypes,
   isAgentsEndpoint,
   isEphemeralAgentId,
@@ -336,6 +340,67 @@ class AgentClient extends BaseClient {
       this.augmentedPrompt = await this.contextHandlers.createContext();
       if (this.augmentedPrompt) {
         sharedRunContextParts.push(this.augmentedPrompt);
+      }
+    }
+
+    /** Auto-RAG: if the agent has file_search with files, query RAG and inject context */
+    if (isAgentsEndpoint(this.options.endpoint) && process.env.RAG_API_URL) {
+      const agent = this.options.agent;
+      const fileIds = agent.tool_resources?.[EToolResources.file_search]?.file_ids ?? [];
+      const hasFileSearch = agent.toolContextMap?.[Tools.file_search] != null
+        || agent.toolDefinitions?.some((def) => def.name === Tools.file_search);
+      if (hasFileSearch && fileIds.length > 0) {
+        try {
+          const userId = this.user ?? this.options.req?.user?.id;
+          const jwtToken = generateShortLivedToken(userId);
+          const userQuery = orderedMessages[orderedMessages.length - 1]?.text ?? '';
+          if (jwtToken && userQuery) {
+            const queryPromises = fileIds.map((file_id) =>
+              axios
+                .post(
+                  `${process.env.RAG_API_URL}/query`,
+                  { file_id, query: userQuery, k: 5, entity_id: agent.id },
+                  {
+                    headers: {
+                      Authorization: `Bearer ${jwtToken}`,
+                      'Content-Type': 'application/json',
+                    },
+                  },
+                )
+                .catch((err) => {
+                  logger.error('[AutoRAG] Error querying file:', err);
+                  return null;
+                }),
+            );
+            const results = await Promise.all(queryPromises);
+            const chunks = results
+              .filter(Boolean)
+              .flatMap((r) =>
+                r.data.map(([doc, distance]) => ({
+                  content: doc.page_content,
+                  source: doc.metadata?.source?.split('/').pop() ?? 'unknown',
+                  relevance: (1.0 - distance).toFixed(4),
+                })),
+              )
+              .sort((a, b) => parseFloat(b.relevance) - parseFloat(a.relevance))
+              .slice(0, 10);
+
+            if (chunks.length > 0) {
+              const ragContext = [
+                'The following information was retrieved from the attached legal documents. Use this context to answer the user\'s question. Cite the source filenames when referencing this information.',
+                '',
+                ...chunks.map(
+                  (c, i) =>
+                    `[${i + 1}] (Source: ${c.source}, Relevance: ${c.relevance})\n${c.content}`,
+                ),
+              ].join('\n');
+              sharedRunContextParts.push(ragContext);
+              logger.debug(`[AutoRAG] Injected ${chunks.length} chunks into agent context`);
+            }
+          }
+        } catch (err) {
+          logger.error('[AutoRAG] Failed to auto-query RAG:', err);
+        }
       }
     }
 
